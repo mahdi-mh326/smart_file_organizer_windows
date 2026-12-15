@@ -1,24 +1,38 @@
 # Smart File Organizer
 
-A lightweight Windows desktop utility built with Python and Tkinter that organizes files in a selected folder by file type and optionally by modification year and month.
+A lightweight Windows desktop utility built with Python and Tkinter that organizes files in a selected folder by file type and optionally by modification year and month—with preview mode, manual one-click sorting, and optional real-time folder monitoring.
 
-## Overview
+## Project Status
 
-Smart File Organizer helps keep cluttered directories—such as your Windows `Downloads` folder—tidy without deleting any files. You can preview planned changes before moving anything, run one-click manual organization, or enable live monitoring to sort newly added files automatically.
-
-> **Status:** Early-stage personal desktop utility. Preview your changes first and keep backups of important files.
+- **Current Stage:** Early-stage working desktop utility (`Phase 01.5 — Repository Polish`).
+- **Implemented:** Preview mode, manual top-level organization, optional `Category/YYYY/MM` date subfolders, safe filename collision renaming, and Watchdog-based live monitoring.
+- **Not Yet Included:** Automated test suite (`tests/` is currently a placeholder) and UI screenshots (`screenshots/` is currently a placeholder).
+- **Recommendation:** Always run **Preview organization** first and keep backups of important files before moving them.
 
 ---
 
 ## Key Features
 
-- **Native Windows GUI:** Built with Python `tkinter` and `ttk` (uses the `vista` theme when available).
-- **Preview Mode:** Simulates organization and logs every planned move (`[PREVIEW]`) without touching any files.
-- **Manual Organization:** Organizes top-level files in the selected folder on demand after explicit confirmation.
-- **Optional Live Monitoring:** Watches the top level of the selected folder using `watchdog` and automatically organizes newly created or renamed/moved files.
-- **Date-Based Subfolders:** Optional `Category/YYYY/MM` folder layout based on each file's last-modified timestamp.
-- **Safe Collision Handling:** Never overwrites existing files; conflicting filenames are renamed automatically (e.g., `report_1.pdf`, `report_2.pdf`).
-- **Non-Destructive & Non-Recursive:** Never deletes files and never recurses into existing subfolders or category folders.
+### Implemented Features
+- **Native Windows GUI:** Clean desktop interface built with Python `tkinter` and `ttk` (uses the `vista` theme when available).
+- **Preview Mode:** Simulates file organization and logs every planned move (`[PREVIEW]`) without modifying any files.
+- **Manual Organization:** Sorts top-level files in the selected folder on demand after an explicit confirmation prompt.
+- **Real-Time Folder Monitoring:** Watches the top level of the target folder using `watchdog` and automatically organizes newly created or renamed/moved files once their size stabilizes.
+- **Date-Based Subfolders:** Optional `Category/YYYY/MM` layout using each file's last-modified timestamp (`st_mtime`).
+- **Safe Collision Handling:** Never overwrites existing files; conflicting names are automatically suffixed (`report_1.pdf`, `report_2.pdf`, etc.).
+- **Non-Destructive & Non-Recursive:** Never deletes files and never scans or modifies existing subfolders or category directories.
+
+---
+
+## Roadmap (Planned Features)
+
+The following improvements are planned for future phases and are **not yet implemented**:
+
+- Automated unit and integration tests in `tests/`
+- Application screenshots in `screenshots/` and an application icon in `assets/`
+- Custom category/extension rules configuration
+- Undo / move history log for reverting recent operations
+- Packaging as a standalone Windows executable (`.exe`)
 
 ---
 
@@ -41,17 +55,17 @@ Smart File Organizer helps keep cluttered directories—such as your Windows `Do
 
 ## Screenshots
 
-Screenshots will be placed in the `screenshots/` directory:
+Screenshots are not yet added. Planned captures will be placed in `screenshots/`:
 
-- `screenshots/main-window.png` — Main application window *(placeholder)*
-- `screenshots/preview-mode.png` — Preview mode activity log *(placeholder)*
+- `screenshots/main-window.png` — Main application window *(planned)*
+- `screenshots/preview-mode.png` — Preview mode activity log *(planned)*
 
 ---
 
 ## Project Structure
 
 ```text
-smart-file-organizer/
+smart_file_organizer_windows/
 │
 ├── app.py               # Tkinter GUI application entry point
 ├── organizer.py         # Core file categorization and moving logic
@@ -87,8 +101,8 @@ smart-file-organizer/
 ### 1. Clone the Repository
 
 ```powershell
-git clone https://github.com/<your-username>/smart-file-organizer.git
-cd smart-file-organizer
+git clone https://github.com/mahdi-mh326/smart_file_organizer_windows.git
+cd smart_file_organizer_windows
 ```
 
 ### 2. Create and Activate a Virtual Environment
