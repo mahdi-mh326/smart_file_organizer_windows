@@ -1,6 +1,6 @@
 from pathlib import Path
 from datetime import datetime
-import shutil
+import os
 
 CATEGORY_MAP = {
     "Photos": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".tif", ".tiff", ".raw"},
@@ -34,6 +34,23 @@ class Organizer:
                 return candidate
             counter += 1
 
+    def _move_without_overwrite(self, source: Path, destination: Path) -> Path:
+        counter = 0
+
+        while True:
+            if counter == 0:
+                candidate = destination
+            else:
+                candidate = destination.with_name(
+                    f"{destination.stem}_{counter}{destination.suffix}"
+                )
+
+            try:
+                os.rename(source, candidate)
+                return candidate
+            except FileExistsError:
+                counter += 1
+
     def destination_for(self, file_path: Path, root: Path, by_date: bool) -> Path:
         category = self.category_for(file_path)
         destination_dir = root / category
@@ -50,12 +67,20 @@ class Organizer:
         if file_path.parent.resolve() != root.resolve():
             return None
         destination = self.destination_for(file_path, root, by_date)
-        relative = destination.relative_to(root)
+
         if preview:
+            relative = destination.relative_to(root)
             return f"[PREVIEW] {file_path.name} -> {relative}"
+
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(file_path), str(destination))
-        return f"[MOVED] {file_path.name} -> {relative}"
+
+        destination = self._move_without_overwrite(
+            file_path,
+            destination
+        )
+
+        relative = destination.relative_to(root)
+        return f"[MOVED] {destination.name} -> {relative}"
 
     def organize(self, root: Path, preview=False, by_date=True):
         root = Path(root)

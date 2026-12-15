@@ -95,6 +95,39 @@ class TestOrganizer(unittest.TestCase):
                 "new document"
             )
 
+    def test_multiple_filename_collisions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+
+            documents_dir = root / "Documents"
+            documents_dir.mkdir()
+
+            (documents_dir / "report.pdf").write_text("original")
+            (documents_dir / "report_1.pdf").write_text("first copy")
+
+            new_file = root / "report.pdf"
+            new_file.write_text("second copy")
+
+            self.organizer.organize_one(
+                new_file,
+                root,
+                preview=False,
+                by_date=False
+            )
+
+            final_file = documents_dir / "report_2.pdf"
+
+            self.assertTrue(final_file.exists())
+            self.assertEqual(final_file.read_text(), "second copy")
+            self.assertEqual(
+                (documents_dir / "report.pdf").read_text(),
+                "original"
+            )
+            self.assertEqual(
+                (documents_dir / "report_1.pdf").read_text(),
+                "first copy"
+            )
+
     
     def test_only_direct_child_files_are_organized(self):
         with tempfile.TemporaryDirectory() as temp_dir:
