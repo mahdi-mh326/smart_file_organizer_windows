@@ -241,39 +241,36 @@ class FolderWatcher:
 
             time.sleep(0.5)
 
-    def stop(self):
+    def request_stop(self):
+        """Request shutdown without blocking the caller."""
         self._running = False
-
         if self.observer is not None:
             try:
                 if self.observer.is_alive():
                     self.observer.stop()
-                    self.observer.join(timeout=3)
+            except Exception:
+                logger.exception("Error while requesting observer shutdown")
+        return not self.is_alive()
 
+    def stop(self, timeout=3):
+        """Synchronous stop helper for non-GUI callers."""
+        self.request_stop()
+        if self.observer is not None:
+            try:
+                if self.observer.is_alive():
+                    self.observer.join(timeout=timeout)
                 if not self.observer.is_alive():
                     self.observer = None
-
             except Exception:
-                logger.exception(
-                    "Error while stopping folder observer"
-                )
+                logger.exception("Error while joining folder observer")
 
         thread = self._thread
-
         if thread is not None:
             try:
-                if (
-                    thread.is_alive()
-                    and thread is not threading.current_thread()
-                ):
-                    thread.join(timeout=3)
-
+                if thread.is_alive() and thread is not threading.current_thread():
+                    thread.join(timeout=timeout)
+                if not thread.is_alive():
+                    self._thread = None
             except Exception:
-                logger.exception(
-                    "Error while stopping polling thread"
-                )
-
-            if not thread.is_alive():
-                self._thread = None
-
+                logger.exception("Error while joining polling thread")
         return not self.is_alive()

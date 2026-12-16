@@ -1,16 +1,15 @@
-
+import logging
 import os
 import queue
 import threading
 import tkinter as tk
-import logging
+
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 
 from logger_config import setup_logging
-from tkinter import ttk, filedialog, messagebox
-from pathlib import Path
-from datetime import datetime
-
-from organizer import Organizer, CATEGORY_MAP
+from organizer import Organizer
 from watcher import FolderWatcher
 
 
@@ -29,8 +28,17 @@ class OrganizerApp:
         self.folder = Path.home() / "Downloads"
         self.organizer = Organizer()
         self.events = queue.Queue()
+
         self.watcher = None
         self.monitoring = False
+        self.monitor_stop_requested = False
+
+        # Prevent manual and live organization from running simultaneously.
+        self.operation_running = False
+        self.deferred_files = []
+
+        # Delay closing until an active organizer operation has finished.
+        self.closing = False
 
         self.preview_var = tk.BooleanVar(value=True)
         self.date_var = tk.BooleanVar(value=True)
@@ -44,6 +52,10 @@ class OrganizerApp:
 
         logger.info("Application initialized.")
         self._log("Application started.")
+
+    # ------------------------------------------------------------------
+    # UI
+    # ------------------------------------------------------------------
 
     def _build_ui(self):
         style = ttk.Style()
@@ -89,11 +101,12 @@ class OrganizerApp:
             expand=True
         )
 
-        ttk.Button(
+        self.choose_folder_button = ttk.Button(
             folder_box,
             text="Choose folder…",
             command=self.choose_folder
-        ).pack(side="right")
+        )
+        self.choose_folder_button.pack(side="right")
 
         options = ttk.LabelFrame(
             outer,
@@ -102,17 +115,28 @@ class OrganizerApp:
         )
         options.pack(fill="x", pady=(0, 12))
 
-        ttk.Checkbutton(
+        self.preview_checkbutton = ttk.Checkbutton(
             options,
             text="Preview only (do not move files)",
             variable=self.preview_var
-        ).grid(row=0, column=0, sticky="w", padx=(0, 24))
+        )
+        self.preview_checkbutton.grid(
+            row=0,
+            column=0,
+            sticky="w",
+            padx=(0, 24)
+        )
 
-        ttk.Checkbutton(
+        self.date_checkbutton = ttk.Checkbutton(
             options,
             text="Create Year / Month subfolders",
             variable=self.date_var
-        ).grid(row=0, column=1, sticky="w")
+        )
+        self.date_checkbutton.grid(
+            row=0,
+            column=1,
+            sticky="w"
+        )
 
         ttk.Label(
             options,
@@ -132,17 +156,19 @@ class OrganizerApp:
         )
         actions.pack(fill="x", pady=(0, 12))
 
-        ttk.Button(
+        self.preview_button = ttk.Button(
             actions,
             text="Preview organization",
             command=lambda: self.run_organize(True)
-        ).pack(side="left", padx=(0, 8))
+        )
+        self.preview_button.pack(side="left", padx=(0, 8))
 
-        ttk.Button(
+        self.organize_button = ttk.Button(
             actions,
             text="Organize now",
             command=lambda: self.run_organize(False)
-        ).pack(side="left", padx=(0, 8))
+        )
+        self.organize_button.pack(side="left", padx=(0, 8))
 
         self.monitor_button = ttk.Button(
             actions,
@@ -151,11 +177,12 @@ class OrganizerApp:
         )
         self.monitor_button.pack(side="left", padx=(0, 8))
 
-        ttk.Button(
+        self.open_folder_button = ttk.Button(
             actions,
             text="Open folder",
             command=self.open_folder
-        ).pack(side="left")
+        )
+        self.open_folder_button.pack(side="left")
 
         log_frame = ttk.LabelFrame(
             outer,
@@ -205,29 +232,39 @@ class OrganizerApp:
     def _refresh_folder_label(self):
         self.folder_label.config(text=str(self.folder))
 
-    def choose_folder(self):
-        selected = filedialog.askdirectory(
-            initialdir=str(self.folder),
-            title="Choose folder to organize"
+    def _set_operation_controls(self, enabled):
+        state = "normal" if enabled else "disabled"
+
+        self.choose_folder_button.config(state=state)
+        self.preview_checkbutton.config(state=state)
+        self.date_checkbutton.config(state=state)
+        self.preview_button.config(state=state)
+        self.organize_button.config(state=state)
+
+        # Keep the monitoring button usable so monitoring can be stopped
+        # while a manual organization operation is in progress.
+        if self.monitoring or self.watcher is not None:
+            self.monitor_button.config(state="normal")
+        else:
+            self.monitor_button.config(state=state)
+
+        self.open_folder_button.config(
+            state="disabled" if self.closing else "normal"
         )
 
-        if not selected:
-            return
+    def _set_operation_started(self, status):
+        self.operation_running = True
+        self._set_operation_controls(False)
+        self.status_var.set(status)
 
-        if self.watcher is not None or self.monitoring:
-            if not self.stop_monitoring():
-                messagebox.showwarning(
-                    "Monitoring is still active",
-                    "The previous folder monitor has not stopped completely. "
-                    "Please try again after it has stopped."
-                )
-                return
+    def _set_operation_finished(self):
+        self.operation_running = False
+        if not self.closing:
+            self._set_operation_controls(True)
 
-        self.folder = Path(selected)
-        self._refresh_folder_label()
-
-        logger.info("Target folder changed: %s", self.folder)
-        self._log(f"Target folder changed to: {self.folder}")
+    # ------------------------------------------------------------------
+    # General helpers
+    # ------------------------------------------------------------------
 
     def _log(self, message):
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -237,22 +274,56 @@ class OrganizerApp:
         self.log.see("end")
         self.log.configure(state="disabled")
 
-    def run_organize(self, force_preview=False):
-        if not self.folder.exists() or not self.folder.is_dir():
-            logger.error("Invalid target folder: %s", self.folder)
+    def choose_folder(self):
+        if self.operation_running or self.closing:
+            return
 
+        selected = filedialog.askdirectory(
+            initialdir=str(self.folder),
+            title="Choose folder to organize"
+        )
+
+        if not selected:
+            return
+
+        if self.watcher is not None or self.monitoring:
+            self.stop_monitoring()
+            messagebox.showwarning(
+                "Monitoring is stopping",
+                "Wait until monitoring has fully stopped, then choose the folder again."
+            )
+            return
+
+        self.folder = Path(selected)
+        self._refresh_folder_label()
+
+        logger.info("Target folder changed: %s", self.folder)
+        self._log(f"Target folder changed to: {self.folder}")
+
+    # ------------------------------------------------------------------
+    # Manual organization
+    # ------------------------------------------------------------------
+
+    def run_organize(self, force_preview=False):
+        if self.operation_running or self.closing:
+            return
+
+        target_folder = self.folder
+        by_date = self.date_var.get()
+        preview = force_preview or self.preview_var.get()
+
+        if not target_folder.exists() or not target_folder.is_dir():
+            logger.error("Invalid target folder: %s", target_folder)
             messagebox.showerror(
                 "Folder error",
                 "The selected folder does not exist."
             )
             return
 
-        preview = force_preview or self.preview_var.get()
-
         if not preview:
             ok = messagebox.askyesno(
                 "Confirm file move",
-                f"Move files inside:\n{self.folder}\n\n"
+                f"Move files inside:\n{target_folder}\n\n"
                 "Files will be moved into category folders. Continue?"
             )
 
@@ -260,15 +331,17 @@ class OrganizerApp:
                 logger.info("Organization cancelled by user.")
                 return
 
-        self.status_var.set("Working…")
+        self._set_operation_started(
+            "Preparing preview…" if preview else "Organizing files…"
+        )
 
         action = "preview" if preview else "organization"
 
         logger.info(
             "Starting %s. Folder: %s | By date: %s",
             action,
-            self.folder,
-            self.date_var.get()
+            target_folder,
+            by_date
         )
 
         self._log(
@@ -278,25 +351,30 @@ class OrganizerApp:
 
         thread = threading.Thread(
             target=self._organize_worker,
-            args=(preview, self.date_var.get()),
+            args=(target_folder, preview, by_date),
             daemon=True
         )
 
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:
+            logger.exception("Could not start organization worker.")
+            self._log("[ERROR] Could not start the organization worker.")
+            self._set_operation_finished()
+            self.status_var.set("Error")
+            self._start_next_deferred_file()
 
-    def _organize_worker(self, preview, by_date):
+    def _organize_worker(self, target_folder, preview, by_date):
         try:
             results = self.organizer.organize(
-                self.folder,
+                target_folder,
                 preview=preview,
                 by_date=by_date
             )
-
             self.events.put(("result", results, preview))
 
         except PermissionError:
             logger.exception("Permission denied during organization.")
-
             self.events.put((
                 "error",
                 "Permission denied while accessing the target folder."
@@ -304,7 +382,6 @@ class OrganizerApp:
 
         except FileNotFoundError:
             logger.exception("Target folder not found during organization.")
-
             self.events.put((
                 "error",
                 "The target folder could not be found."
@@ -312,7 +389,6 @@ class OrganizerApp:
 
         except OSError:
             logger.exception("OS error during organization.")
-
             self.events.put((
                 "error",
                 "Unable to access the target folder due to a system error."
@@ -320,20 +396,28 @@ class OrganizerApp:
 
         except Exception:
             logger.exception("Unexpected organization error.")
-
             self.events.put((
                 "error",
                 "An unexpected error occurred while organizing files."
             ))
 
+    # ------------------------------------------------------------------
+    # Live monitoring
+    # ------------------------------------------------------------------
+
     def toggle_monitoring(self):
+        if self.closing:
+            return
+
         if self.monitoring or self.watcher is not None:
             self.stop_monitoring()
             return
 
+        if self.operation_running:
+            return
+
         if not self.folder.exists() or not self.folder.is_dir():
             logger.error("Cannot monitor invalid folder: %s", self.folder)
-
             messagebox.showerror(
                 "Folder error",
                 "Choose an existing folder first."
@@ -356,10 +440,15 @@ class OrganizerApp:
             logger.info("Live monitoring cancelled by user.")
             return
 
+        monitored_folder = self.folder
+        monitored_by_date = self.date_var.get()
+
+        # Capture the selected folder and date option in this callback.
         self.watcher = FolderWatcher(
-            self.folder,
-            lambda p: self.events.put(("new_file", p)),
-            by_date=self.date_var.get()
+            monitored_folder,
+            lambda path, folder=monitored_folder, date=monitored_by_date:
+                self.events.put(("new_file", path, folder, date)),
+            by_date=monitored_by_date
         )
 
         try:
@@ -368,7 +457,6 @@ class OrganizerApp:
         except PermissionError:
             logger.exception("Permission denied while starting monitoring.")
             self._cleanup_failed_watcher()
-
             messagebox.showerror(
                 "Monitoring error",
                 "Permission denied while accessing the selected folder."
@@ -378,7 +466,6 @@ class OrganizerApp:
         except FileNotFoundError:
             logger.exception("Folder not found while starting monitoring.")
             self._cleanup_failed_watcher()
-
             messagebox.showerror(
                 "Monitoring error",
                 "The selected folder could not be found."
@@ -388,7 +475,6 @@ class OrganizerApp:
         except OSError:
             logger.exception("OS error while starting monitoring.")
             self._cleanup_failed_watcher()
-
             messagebox.showerror(
                 "Monitoring error",
                 "Could not start live monitoring due to a system error."
@@ -398,7 +484,6 @@ class OrganizerApp:
         except Exception:
             logger.exception("Unexpected error while starting monitoring.")
             self._cleanup_failed_watcher()
-
             messagebox.showerror(
                 "Monitoring error",
                 "An unexpected error occurred while starting monitoring."
@@ -406,119 +491,156 @@ class OrganizerApp:
             return
 
         self.monitoring = True
-
-        self.monitor_button.config(
-            text="Stop live monitoring"
-        )
-
+        self.monitor_button.config(text="Stop live monitoring")
         self.status_var.set("Live monitoring")
 
-        logger.info("Live monitoring started: %s", self.folder)
-        self._log(f"Live monitoring started: {self.folder}")
+        logger.info("Live monitoring started: %s", monitored_folder)
+        self._log(f"Live monitoring started: {monitored_folder}")
 
     def _cleanup_failed_watcher(self):
         if self.watcher is None:
+            self.monitoring = False
+            self.monitor_stop_requested = False
             return True
 
         try:
-            stopped = self.watcher.stop()
-
+            self.watcher.request_stop()
         except Exception:
-            logger.exception("Failed watcher cleanup error.")
-
-            self._log(
-                "[WARNING] Could not completely stop the failed watcher."
-            )
-
-            self.status_var.set("Watcher cleanup pending")
-            self.monitoring = True
-
-            self.monitor_button.config(
-                text="Stop live monitoring"
-            )
-
+            logger.exception("Failed watcher cleanup request.")
+            self.status_var.set("Watcher shutdown error")
             return False
 
-        if stopped:
-            self.watcher = None
-            self.monitoring = False
-
-            self.monitor_button.config(
-                text="Start live monitoring"
-            )
-
-            logger.info("Failed watcher cleanup completed.")
-            return True
-
-        logger.warning("Watcher is still shutting down.")
-
-        self._log(
-            "[WARNING] Watcher is still shutting down. "
-            "Its reference has been retained."
-        )
-
+        self.monitor_stop_requested = True
         self.monitoring = True
-
-        self.monitor_button.config(
-            text="Stop live monitoring"
-        )
-
-        self.status_var.set("Watcher cleanup pending")
-
+        self.monitor_button.config(text="Stopping monitoring…")
+        self.status_var.set("Cleaning up watcher…")
         return False
 
     def stop_monitoring(self):
-        if self.watcher is not None:
-            try:
-                stopped = self.watcher.stop()
+        if self.watcher is None:
+            self.monitoring = False
+            self.monitor_stop_requested = False
+            self.monitor_button.config(text="Start live monitoring")
+            return True
 
-            except Exception:
-                logger.exception("Error while stopping monitoring.")
+        try:
+            self.watcher.request_stop()
+        except Exception:
+            logger.exception("Error while requesting monitoring shutdown.")
+            self._log("[ERROR] Could not request watcher shutdown.")
+            self.status_var.set("Watcher shutdown error")
+            return False
 
-                self._log(
-                    "[ERROR] An error occurred while stopping monitoring."
-                )
-
-                self.status_var.set("Watcher shutdown error")
-                self.monitoring = True
-
-                self.monitor_button.config(
-                    text="Stop live monitoring"
-                )
-
-                return False
-
-            if not stopped:
-                logger.warning("Watcher is still shutting down.")
-
-                self._log(
-                    "[WARNING] Watcher is still shutting down. "
-                    "Please try stopping it again shortly."
-                )
-
-                self.status_var.set("Stopping monitoring…")
-                self.monitoring = True
-
-                self.monitor_button.config(
-                    text="Stop live monitoring"
-                )
-
-                return False
-
-            self.watcher = None
-
-        self.monitoring = False
-
+        self.monitor_stop_requested = True
+        self.monitoring = True
         self.monitor_button.config(
-            text="Start live monitoring"
+            text="Stopping monitoring…",
+            state="disabled"
         )
+        self.status_var.set("Stopping monitoring…")
+        logger.info("Live monitoring shutdown requested.")
+        self._log("Stopping live monitoring…")
+        return not self.watcher.is_alive()
 
-        self.status_var.set("Ready")
+    # Serialized live-file processing
+    # ------------------------------------------------------------------
 
-        logger.info("Live monitoring stopped.")
-        self._log("Live monitoring stopped.")
+    def _start_next_deferred_file(self):
+        if self.operation_running or self.closing:
+            return
 
-        return True
+        while self.deferred_files:
+            path, target_folder, by_date = self.deferred_files.pop(0)
+
+            try:
+                # It may already have been handled by the bulk operation,
+                # or may have been moved/deleted by another process.
+                if not path.exists() or not path.is_file():
+                    continue
+                if path.parent.resolve() != target_folder.resolve():
+                    continue
+            except OSError:
+                continue
+
+            self._set_operation_started("Organizing monitored file…")
+
+            thread = threading.Thread(
+                target=self._live_file_worker,
+                args=(path, target_folder, by_date),
+                daemon=True
+            )
+
+            try:
+                thread.start()
+            except RuntimeError:
+                logger.exception("Could not start live-file worker.")
+                self._log(
+                    f"[ERROR] Could not start processing {path.name}."
+                )
+                self._set_operation_finished()
+                continue
+
+            return
+
+        if not self.closing:
+            self.status_var.set(
+                "Live monitoring" if self.monitoring else "Ready"
+            )
+
+    def _live_file_worker(self, path, target_folder, by_date):
+        try:
+            result = self.organizer.organize_one(
+                path,
+                target_folder,
+                preview=False,
+                by_date=by_date
+            )
+            self.events.put(("live_result", result, path))
+
+        except PermissionError:
+            logger.exception(
+                "Permission denied for monitored file: %s",
+                path
+            )
+            self.events.put((
+                "live_error",
+                f"[ERROR] {path.name}: Permission denied. "
+                "Cannot access or move file."
+            ))
+
+        except FileNotFoundError:
+            logger.exception("Monitored file not found: %s", path)
+            self.events.put((
+                "live_error",
+                f"[ERROR] {path.name}: File not found "
+                "(it may have been moved or deleted)."
+            ))
+
+        except OSError:
+            logger.exception(
+                "OS error while organizing monitored file: %s",
+                path
+            )
+            self.events.put((
+                "live_error",
+                f"[ERROR] {path.name}: Unable to organize file "
+                "due to a system error."
+            ))
+
+        except Exception:
+            logger.exception(
+                "Unexpected error for monitored file: %s",
+                path
+            )
+            self.events.put((
+                "live_error",
+                f"[ERROR] {path.name}: An unexpected error "
+                "occurred while organizing file."
+            ))
+
+    # ------------------------------------------------------------------
+    # Event processing (Tkinter main thread)
+    # ------------------------------------------------------------------
 
     def _process_events(self):
         try:
@@ -529,20 +651,20 @@ class OrganizerApp:
                 if kind == "result":
                     _, results, preview = event
 
-                    for line in results["messages"]:
+                    for line in results.get("messages", []):
                         self._log(line)
 
                     error_count = results.get("errors", 0)
+                    file_count = results.get("count", 0)
 
                     summary = (
-                        f"Finished: {results['count']} file(s) "
+                        f"Finished: {file_count} file(s) "
                         f"{'would be organized' if preview else 'processed'}"
                     )
 
                     if error_count:
                         summary += f", {error_count} failed."
                         self.status_var.set("Completed with errors")
-
                     else:
                         summary += "."
                         self.status_var.set(
@@ -553,81 +675,83 @@ class OrganizerApp:
                     logger.info(
                         "%s completed. Files: %s | Errors: %s",
                         "Preview" if preview else "Organization",
-                        results["count"],
+                        file_count,
                         error_count
                     )
 
                     self._log(summary)
+                    self._set_operation_finished()
+                    self._start_next_deferred_file()
 
                 elif kind == "new_file":
-                    path = Path(event[1])
+                    _, path, target_folder, by_date = event
+                    path = Path(path)
+                    target_folder = Path(target_folder)
 
-                    try:
-                        result = self.organizer.organize_one(
-                            path,
-                            self.folder,
-                            preview=False,
-                            by_date=self.date_var.get()
-                        )
+                    # Queue it even when idle, so every live-file operation
+                    # follows the same serialized execution path.
+                    self.deferred_files.append((
+                        path,
+                        target_folder,
+                        by_date
+                    ))
+                    self._start_next_deferred_file()
 
-                        if result:
-                            logger.info("Live organization result: %s", result)
-                            self._log(result)
+                elif kind == "live_result":
+                    _, result, path = event
 
-                    except PermissionError:
-                        logger.exception(
-                            "Permission denied for monitored file: %s",
-                            path
-                        )
+                    if result:
+                        logger.info("Live organization result: %s", result)
+                        self._log(result)
 
-                        self._log(
-                            f"[ERROR] {path.name}: Permission denied. "
-                            "Cannot access or move file."
-                        )
+                    self._set_operation_finished()
+                    self._start_next_deferred_file()
 
-                    except FileNotFoundError:
-                        logger.exception(
-                            "Monitored file not found: %s",
-                            path
-                        )
-
-                        self._log(
-                            f"[ERROR] {path.name}: File not found "
-                            "(it may have been moved or deleted)."
-                        )
-
-                    except OSError:
-                        logger.exception(
-                            "OS error while organizing monitored file: %s",
-                            path
-                        )
-
-                        self._log(
-                            f"[ERROR] {path.name}: Unable to organize file "
-                            "due to a system error."
-                        )
-
-                    except Exception:
-                        logger.exception(
-                            "Unexpected error for monitored file: %s",
-                            path
-                        )
-
-                        self._log(
-                            f"[ERROR] {path.name}: An unexpected error "
-                            "occurred while organizing file."
-                        )
+                elif kind == "live_error":
+                    self._log(event[1])
+                    self._set_operation_finished()
+                    self._start_next_deferred_file()
 
                 elif kind == "error":
-                    logger.error("Background operation error: %s", event[1])
-
+                    logger.error(
+                        "Background operation error: %s",
+                        event[1]
+                    )
                     self._log(f"ERROR: {event[1]}")
                     self.status_var.set("Error")
+
+                    self._set_operation_finished()
+                    self._start_next_deferred_file()
 
         except queue.Empty:
             pass
 
+        if self.watcher is not None and self.monitor_stop_requested:
+            if not self.watcher.is_alive():
+                self.watcher = None
+                self.monitoring = False
+                self.monitor_stop_requested = False
+                if not self.closing:
+                    self.monitor_button.config(
+                        text="Start live monitoring",
+                        state="normal"
+                    )
+                    if not self.operation_running:
+                        self.status_var.set("Ready")
+                logger.info("Live monitoring stopped completely.")
+                self._log("Live monitoring stopped.")
+
+        if self.closing:
+            watcher_alive = self.watcher is not None and self.watcher.is_alive()
+            if not self.operation_running and not watcher_alive:
+                self._finish_close()
+                return
+
         self.root.after(150, self._process_events)
+
+    # ------------------------------------------------------------------
+    # Other actions and shutdown
+    # ------------------------------------------------------------------
 
     def open_folder(self):
         if self.folder.exists():
@@ -642,28 +766,49 @@ class OrganizerApp:
 
             except OSError:
                 logger.exception("Could not open folder: %s", self.folder)
-
                 messagebox.showerror(
                     "Folder error",
                     "Could not open the selected folder."
                 )
 
     def _on_close(self):
-        logger.info("Application shutdown requested.")
+        if self.closing:
+            return
 
-        stopped = self.stop_monitoring()
-
-        if not stopped:
+        if self.operation_running:
             close_anyway = messagebox.askyesno(
-                "Monitoring is still stopping",
-                "The folder watcher has not stopped completely.\n\n"
-                "Do you still want to close the application?"
+                "Operation in progress",
+                "A file operation is still running. The application will wait "
+                "for it to finish before closing. Continue?"
             )
-
             if not close_anyway:
                 logger.info("Application shutdown cancelled by user.")
                 return
 
+        logger.info("Application shutdown requested.")
+        self.closing = True
+        self._set_operation_controls(False)
+        self.monitor_button.config(state="disabled")
+        self.status_var.set("Shutting down safely…")
+
+        if self.watcher is not None:
+            try:
+                self.watcher.request_stop()
+                self.monitor_stop_requested = True
+            except Exception:
+                logger.exception("Could not request watcher shutdown.")
+
+        if self.operation_running:
+            logger.info("Shutdown deferred until active operation completes.")
+
+
+    def _finish_close(self):
+        if self.operation_running:
+            return
+        if self.watcher is not None and self.watcher.is_alive():
+            return
+
+        self.closing = True
         logger.info("Application closed.")
         self.root.destroy()
 
